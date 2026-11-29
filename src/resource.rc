@@ -84,6 +84,8 @@ BEGIN
     IDS_MENU_RESTORE_HEADER     "--- Cliquer pour réafficher ---"
     IDS_MENU_RESTORE_ITEM_FMT   "Réafficher : %s"
     IDS_MENU_CLEAR_EXCLUSIONS   "Tout réafficher (effacer les exclusions)"
+    IDS_MENU_EXPAND_GROUP       "Développer le groupe"
+    IDS_MENU_COLLAPSE_GROUP     "Réduire le groupe"
 
     // Zone de notification (System Tray)
     IDS_TRAY_OPEN               "Ouvrir le Task Manager"
@@ -207,6 +209,8 @@ BEGIN
     EN_ID(IDS_MENU_RESTORE_HEADER)     "--- Click to restore ---"
     EN_ID(IDS_MENU_RESTORE_ITEM_FMT)   "Restore: %s"
     EN_ID(IDS_MENU_CLEAR_EXCLUSIONS)   "Restore all (clear exclusions)"
+    EN_ID(IDS_MENU_EXPAND_GROUP)       "Expand group"
+    EN_ID(IDS_MENU_COLLAPSE_GROUP)     "Collapse group"
 
     // System Tray
     EN_ID(IDS_TRAY_OPEN)               "Open Task Manager"
@@ -327,6 +331,8 @@ BEGIN
     ES_ID(IDS_MENU_RESTORE_HEADER)     "--- Clic para mostrar de nuevo ---"
     ES_ID(IDS_MENU_RESTORE_ITEM_FMT)   "Mostrar: %s"
     ES_ID(IDS_MENU_CLEAR_EXCLUSIONS)   "Mostrar todos (borrar exclusiones)"
+    ES_ID(IDS_MENU_EXPAND_GROUP)       "Expandir grupo"
+    ES_ID(IDS_MENU_COLLAPSE_GROUP)     "Contraer grupo"
 
     ES_ID(IDS_TRAY_OPEN)               "Abrir Administrador de tareas"
     ES_ID(IDS_TRAY_EXIT)               "Salir definitivamente"
@@ -439,6 +445,8 @@ BEGIN
     DE_ID(IDS_MENU_RESTORE_HEADER)     "--- Klicken zum Einblenden ---"
     DE_ID(IDS_MENU_RESTORE_ITEM_FMT)   "Einblenden: %s"
     DE_ID(IDS_MENU_CLEAR_EXCLUSIONS)   "Alle einblenden (Ausnahmen löschen)"
+    DE_ID(IDS_MENU_EXPAND_GROUP)       "Gruppe erweitern"
+    DE_ID(IDS_MENU_COLLAPSE_GROUP)     "Gruppe reduzieren"
 
     DE_ID(IDS_TRAY_OPEN)               "Task-Manager öffnen"
     DE_ID(IDS_TRAY_EXIT)               "Endgültig beenden"
@@ -551,6 +559,8 @@ BEGIN
     IT_ID(IDS_MENU_RESTORE_HEADER)     "--- Clicca per mostrare ---"
     IT_ID(IDS_MENU_RESTORE_ITEM_FMT)   "Mostra: %s"
     IT_ID(IDS_MENU_CLEAR_EXCLUSIONS)   "Mostra tutti (cancella esclusioni)"
+    IT_ID(IDS_MENU_EXPAND_GROUP)       "Espandi gruppo"
+    IT_ID(IDS_MENU_COLLAPSE_GROUP)     "Comprimi gruppo"
 
     IT_ID(IDS_TRAY_OPEN)               "Apri Gestione attività"
     IT_ID(IDS_TRAY_EXIT)               "Esci definitivamente"
@@ -663,6 +673,8 @@ BEGIN
     PT_ID(IDS_MENU_RESTORE_HEADER)     "--- Clique para reexibir ---"
     PT_ID(IDS_MENU_RESTORE_ITEM_FMT)   "Reexibir: %s"
     PT_ID(IDS_MENU_CLEAR_EXCLUSIONS)   "Reexibir todos (limpar exclusões)"
+    PT_ID(IDS_MENU_EXPAND_GROUP)       "Expandir grupo"
+    PT_ID(IDS_MENU_COLLAPSE_GROUP)     "Recolher grupo"
 
     PT_ID(IDS_TRAY_OPEN)               "Abrir Gerenciador de Tarefas"
     PT_ID(IDS_TRAY_EXIT)               "Sair definitivamente"

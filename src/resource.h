@@ -69,6 +69,8 @@
 #define IDS_MENU_RESTORE_HEADER         5043
 #define IDS_MENU_RESTORE_ITEM_FMT       5044
 #define IDS_MENU_CLEAR_EXCLUSIONS       5045
+#define IDS_MENU_EXPAND_GROUP           5046
+#define IDS_MENU_COLLAPSE_GROUP         5047
 
 // Zone de notification (System Tray)
 #define IDS_TRAY_OPEN                   5050

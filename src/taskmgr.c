@@ -138,6 +138,7 @@ processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #define IDM_HIDE_BY_NAME          3020
 #define IDM_MANAGE_EXCLUSIONS     3021
 #define IDM_CLEAR_ALL_EXCLUSIONS  3022
+#define IDM_TOGGLE_GROUP          3023
 #define IDM_RESTORE_EXCLUSION_BASE 3100 // 3100 à 3355 pour restaurer des processus individuels
 
 // Colonnes de la ListView
@@ -216,11 +217,65 @@ static ULONGLONG g_LastSysKernelTime = 0;
 static ULONGLONG g_LastSysUserTime = 0;
 static ULONGLONG g_LastRefreshTime = 0;
 
-// Stockage dynamique en mémoire pour le tri et la synchronisation anti-scintillement
+// Stockage dynamique en mémoire pour le tri, le regroupement et la synchronisation anti-scintillement
 static ProcessEntry g_Processes[MAX_HISTORY_PROCESSES];
 static int g_ProcessCount = 0;
 static ProcessEntry* g_FilteredList[MAX_HISTORY_PROCESSES];
 static int g_FilteredCount = 0;
+
+typedef enum {
+    ROW_SINGLE = 0,
+    ROW_GROUP  = 1,
+    ROW_CHILD  = 2
+} DisplayRowType;
+
+typedef struct {
+    DisplayRowType type;
+    BOOL bExpanded;
+    int childCount;
+    DWORD pid;
+    WCHAR szExeName[MAX_PATH];
+    WCHAR szDisplayName[MAX_PATH + 32];
+    WCHAR szCmdLine[1024];
+    WCHAR szFullPath[MAX_PATH];
+    double cpuPercent;
+    SIZE_T workingSetMB;
+    double diskMBPerSec;
+    double netKBPerSec;
+    double gpuPercent;
+    DWORD priorityClass;
+    BOOL bPriorityMixed;
+    int sortPriorityRank;
+} DisplayRow;
+
+typedef struct {
+    WCHAR szExeName[MAX_PATH];
+    int memberStart;
+    int memberCount;
+    BOOL bExpanded;
+    DWORD repPid;
+    double totalCpu;
+    SIZE_T totalRamMB;
+    double totalDiskMBPerSec;
+    double totalNetKBPerSec;
+    double totalGpuPercent;
+    DWORD commonPriority;
+    BOOL bPriorityMixed;
+    int maxPriorityRank;
+    WCHAR szFullPath[MAX_PATH];
+    WCHAR szCmdLine[1024];
+} ProcessGroup;
+
+static ProcessGroup g_Groups[MAX_HISTORY_PROCESSES];
+static ProcessGroup* g_GroupPointers[MAX_HISTORY_PROCESSES];
+static int g_GroupCount = 0;
+static DisplayRow g_DisplayRows[MAX_HISTORY_PROCESSES];
+static int g_DisplayCount = 0;
+static double g_LastTotalCpuPercent = 0.0;
+
+#define MAX_EXPANDED_GROUPS 256
+static WCHAR g_ExpandedGroups[MAX_EXPANDED_GROUPS][MAX_PATH];
+static int g_ExpandedGroupCount = 0;
 
 // Gestion des processus exclus par leur nom
 #define MAX_EXCLUDED_PROCESSES 256
@@ -390,6 +445,8 @@ typedef BOOL (APIENTRY *pfnVerQueryValueW)(LPCVOID, LPCWSTR, LPVOID*, PUINT);
 LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
 void InitListViewColumns(HWND hListView);
 void RefreshProcessList(void);
+void RebuildDisplayList(void);
+void ToggleGroupExpandedByIndex(int rowIndex);
 void TerminateSelectedProcessImmediately(void);
 void SetSelectedProcessPriority(DWORD priorityClass);
 void UpdateStatusBar(int displayedCount, int totalCount, double totalCpu);
@@ -508,6 +565,8 @@ const WCHAR* GetResString(UINT uID) {
     case IDS_MENU_RESTORE_HEADER: return bEn ? L"--- Click to restore ---" : L"--- Cliquer pour réafficher ---";
     case IDS_MENU_RESTORE_ITEM_FMT: return bEn ? L"Restore: %s" : L"Réafficher : %s";
     case IDS_MENU_CLEAR_EXCLUSIONS: return bEn ? L"Restore all (clear exclusions)" : L"Tout réafficher (effacer les exclusions)";
+    case IDS_MENU_EXPAND_GROUP: return bEn ? L"Expand group" : L"Développer le groupe";
+    case IDS_MENU_COLLAPSE_GROUP: return bEn ? L"Collapse group" : L"Réduire le groupe";
     case IDS_TRAY_OPEN: return bEn ? L"Open Task Manager" : L"Ouvrir le Task Manager";
     case IDS_TRAY_EXIT: return bEn ? L"Exit permanently" : L"Quitter définitivement";
     case IDS_TRAY_CPU_FMT: return bEn ? L"CPU History: %.1f %%" : L"Historique CPU : %.1f %%";
@@ -2298,7 +2357,9 @@ static BOOL IsListCellTruncated(HWND hListView, int iItem, int iSubItem, WCHAR *
 
     HDC hdc = GetDC(hListView);
     if (!hdc) return FALSE;
-    HFONT hFontUse = g_hFont ? g_hFont : (HFONT)SendMessageW(hListView, WM_GETFONT, 0, 0);
+    HFONT hFontUse = (iItem >= 0 && iItem < g_DisplayCount && g_DisplayRows[iItem].type == ROW_GROUP && g_hFontBold)
+        ? g_hFontBold
+        : (g_hFont ? g_hFont : (HFONT)SendMessageW(hListView, WM_GETFONT, 0, 0));
     HFONT hOldFont = hFontUse ? (HFONT)SelectObject(hdc, hFontUse) : NULL;
 
     SIZE textSz = { 0, 0 };
@@ -2383,6 +2444,30 @@ static LRESULT CALLBACK ListViewSubclassProc(
         if (g_hListTooltip) {
             SendMessageW(g_hListTooltip, TTM_POP, 0, 0);
             SendMessageW(g_hListTooltip, TTM_ACTIVATE, FALSE, 0);
+        }
+    } else if (uMsg == WM_KEYDOWN) {
+        int sel = ListView_GetNextItem(hWnd, -1, LVNI_SELECTED);
+        if (sel >= 0 && sel < g_DisplayCount) {
+            if (wParam == VK_RETURN && g_DisplayRows[sel].type == ROW_GROUP) {
+                ToggleGroupExpandedByIndex(sel);
+                return 0;
+            } else if (wParam == VK_RIGHT && g_DisplayRows[sel].type == ROW_GROUP && !g_DisplayRows[sel].bExpanded) {
+                ToggleGroupExpandedByIndex(sel);
+                return 0;
+            } else if (wParam == VK_LEFT) {
+                if (g_DisplayRows[sel].type == ROW_GROUP && g_DisplayRows[sel].bExpanded) {
+                    ToggleGroupExpandedByIndex(sel);
+                    return 0;
+                } else if (g_DisplayRows[sel].type == ROW_CHILD) {
+                    for (int p = sel - 1; p >= 0; p--) {
+                        if (g_DisplayRows[p].type == ROW_GROUP) {
+                            ListView_SetItemState(hWnd, p, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                            ListView_EnsureVisible(hWnd, p, FALSE);
+                            return 0;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3801,16 +3886,23 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
             RefreshProcessList();
             break;
 
+        case IDM_TOGGLE_GROUP: {
+            int selectedIndex = ListView_GetNextItem(g_hListView, -1, LVNI_SELECTED);
+            if (selectedIndex >= 0 && selectedIndex < g_DisplayCount && g_DisplayRows[selectedIndex].type == ROW_GROUP) {
+                ToggleGroupExpandedByIndex(selectedIndex);
+            }
+            break;
+        }
+
         case IDM_HIDE_BY_NAME: {
             int selectedIndex = ListView_GetNextItem(g_hListView, -1, LVNI_SELECTED);
-            if (selectedIndex >= 0) {
-                WCHAR szProcName[MAX_PATH] = { 0 };
-                ListView_GetItemText(g_hListView, selectedIndex, COL_NAME, szProcName, MAX_PATH);
-                if (szProcName[0] != L'\0') {
-                    AddExcludedProcess(szProcName);
+            if (selectedIndex >= 0 && selectedIndex < g_DisplayCount) {
+                const WCHAR *szExe = g_DisplayRows[selectedIndex].szExeName;
+                if (szExe[0] != L'\0') {
+                    AddExcludedProcess(szExe);
                     SaveSettings();
                     UpdateExclusionsButtonText();
-                    RefreshProcessList();
+                    RebuildDisplayList();
                 }
             }
             break;
@@ -3819,7 +3911,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
         case IDC_EDIT_SEARCH:
             if (notifyCode == EN_CHANGE) {
                 GetWindowTextW(g_hEditSearch, g_szSearchFilter, sizeof(g_szSearchFilter) / sizeof(WCHAR));
-                RefreshProcessList();
+                RebuildDisplayList();
             }
             break;
 
@@ -3873,24 +3965,24 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
         case IDM_OPEN_LOCATION: {
             int selectedIndex = ListView_GetNextItem(g_hListView, -1, LVNI_SELECTED);
-            if (selectedIndex >= 0) {
-                LVITEMW item;
-                item.mask = LVIF_PARAM;
-                item.iItem = selectedIndex;
-                item.iSubItem = 0;
-                if (ListView_GetItem(g_hListView, &item)) {
-                    DWORD pid = (DWORD)item.lParam;
-                    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (selectedIndex >= 0 && selectedIndex < g_DisplayCount) {
+                WCHAR szPath[MAX_PATH] = { 0 };
+                if (g_DisplayRows[selectedIndex].szFullPath[0] != L'\0') {
+                    wcsncpy_s(szPath, MAX_PATH, g_DisplayRows[selectedIndex].szFullPath, _TRUNCATE);
+                } else if (g_DisplayRows[selectedIndex].pid != 0) {
+                    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, g_DisplayRows[selectedIndex].pid);
                     if (hProc) {
-                        WCHAR szPath[MAX_PATH] = { 0 };
                         DWORD size = MAX_PATH;
-                        if (QueryFullProcessImageNameW(hProc, 0, szPath, &size)) {
-                            WCHAR szSelectParam[MAX_PATH + 32];
-                            wsprintfW(szSelectParam, L"/select,\"%s\"", szPath);
-                            ShellExecuteW(NULL, L"open", L"explorer.exe", szSelectParam, NULL, SW_SHOWNORMAL);
+                        if (!QueryFullProcessImageNameW(hProc, 0, szPath, &size)) {
+                            szPath[0] = L'\0';
                         }
                         CloseHandle(hProc);
                     }
+                }
+                if (szPath[0] != L'\0') {
+                    WCHAR szSelectParam[MAX_PATH + 32];
+                    wsprintfW(szSelectParam, L"/select,\"%s\"", szPath);
+                    ShellExecuteW(NULL, L"open", L"explorer.exe", szSelectParam, NULL, SW_SHOWNORMAL);
                 }
             }
             break;
@@ -3941,30 +4033,51 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
         if (lpnm->idFrom == IDC_LISTVIEW) {
-            // RENDU PERSONNALISÉ DES LIGNES EN MODE SOMBRE (TEXTE BLANC & FOND SOMBRE LISIBLE)
+            // RENDU PERSONNALISÉ DES LIGNES (GROUPES EN GRAS, HIÉRARCHIE ET MODE SOMBRE)
             if (lpnm->code == NM_CUSTOMDRAW) {
                 LPNMLVCUSTOMDRAW lplvcd = (LPNMLVCUSTOMDRAW)lParam;
                 if (lplvcd->nmcd.dwDrawStage == CDDS_PREPAINT) {
                     return CDRF_NOTIFYITEMDRAW;
                 }
                 if (lplvcd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                    int idx = (int)lplvcd->nmcd.dwItemSpec;
+                    DisplayRowType rtype = (idx >= 0 && idx < g_DisplayCount) ? g_DisplayRows[idx].type : ROW_SINGLE;
+
+                    if (rtype == ROW_GROUP && g_hFontBold) {
+                        SelectObject(lplvcd->nmcd.hdc, g_hFontBold);
+                    } else if (g_hFont) {
+                        SelectObject(lplvcd->nmcd.hdc, g_hFont);
+                    }
+
                     if (g_bDarkModeActive) {
-                        // Alternance subtile de gris ardoise feutré pour une lisibilité optimale sans noir agressif
-                        if ((lplvcd->nmcd.dwItemSpec % 2) == 1) {
-                            lplvcd->clrTextBk = RGB(42, 44, 52);
+                        if (rtype == ROW_GROUP) {
+                            lplvcd->clrTextBk = RGB(48, 51, 61);
+                            lplvcd->clrText = RGB(248, 250, 255);
+                        } else if (rtype == ROW_CHILD) {
+                            lplvcd->clrTextBk = RGB(31, 33, 39);
+                            lplvcd->clrText = RGB(214, 218, 228);
                         } else {
-                            lplvcd->clrTextBk = RGB(36, 38, 44);
+                            // Alternance subtile de gris ardoise feutré pour une lisibilité optimale sans noir agressif
+                            lplvcd->clrTextBk = ((idx % 2) == 1) ? RGB(42, 44, 52) : RGB(36, 38, 44);
+                            lplvcd->clrText = RGB(242, 244, 248);
                         }
-                        lplvcd->clrText = RGB(242, 244, 248);
                     } else {
-                        lplvcd->clrTextBk = RGB(255, 255, 255);
-                        lplvcd->clrText = RGB(0, 0, 0);
+                        if (rtype == ROW_GROUP) {
+                            lplvcd->clrTextBk = RGB(240, 244, 250);
+                            lplvcd->clrText = RGB(15, 23, 42);
+                        } else if (rtype == ROW_CHILD) {
+                            lplvcd->clrTextBk = RGB(250, 251, 253);
+                            lplvcd->clrText = RGB(55, 65, 81);
+                        } else {
+                            lplvcd->clrTextBk = RGB(255, 255, 255);
+                            lplvcd->clrText = RGB(0, 0, 0);
+                        }
                     }
                     return CDRF_NEWFONT;
                 }
             }
 
-            // CLIC SUR UN EN-TÊTE DE COLONNE -> TRI DES PROCESSUS
+            // CLIC SUR UN EN-TÊTE DE COLONNE -> TRI DES PROCESSUS ET GROUPES
             if (lpnm->code == LVN_COLUMNCLICK) {
                 LPNMLISTVIEW pnmv = (LPNMLISTVIEW)lParam;
                 int clickedCol = pnmv->iSubItem;
@@ -3983,20 +4096,50 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
                 UpdateHeaderSortArrow();
                 SaveSettings();
-                qsort(g_FilteredList, g_FilteredCount, sizeof(ProcessEntry*), ProcessCompare);
-                RefreshProcessList();
+                RebuildDisplayList();
                 return 0;
+            }
+
+            // SIMPLE CLIC SUR LA FLÈCHE (▸/▼) D'UN GROUPE -> DÉPLIER / REPLIER
+            if (lpnm->code == NM_CLICK) {
+                LPNMITEMACTIVATE lpnmitem = (LPNMITEMACTIVATE)lParam;
+                if (lpnmitem->iItem >= 0 && lpnmitem->iItem < g_DisplayCount &&
+                    g_DisplayRows[lpnmitem->iItem].type == ROW_GROUP &&
+                    lpnmitem->iSubItem == COL_NAME) {
+                    RECT rcSub = { 0 };
+                    if (ListView_GetSubItemRect(g_hListView, lpnmitem->iItem, COL_NAME, LVIR_BOUNDS, &rcSub)) {
+                        if (lpnmitem->ptAction.x <= rcSub.left + 26) {
+                            ToggleGroupExpandedByIndex(lpnmitem->iItem);
+                            return 0;
+                        }
+                    }
+                }
+            }
+
+            // DOUBLE-CLIC SUR UN GROUPE -> DÉPLIER / REPLIER
+            if (lpnm->code == NM_DBLCLK) {
+                LPNMITEMACTIVATE lpnmitem = (LPNMITEMACTIVATE)lParam;
+                if (lpnmitem->iItem >= 0 && lpnmitem->iItem < g_DisplayCount &&
+                    g_DisplayRows[lpnmitem->iItem].type == ROW_GROUP) {
+                    ToggleGroupExpandedByIndex(lpnmitem->iItem);
+                    return 0;
+                }
             }
 
             // CLIC DROIT -> MENU CONTEXTUEL
             if (lpnm->code == NM_RCLICK) {
                 LPNMITEMACTIVATE lpnmitem = (LPNMITEMACTIVATE)lParam;
-                if (lpnmitem->iItem >= 0) {
+                if (lpnmitem->iItem >= 0 && lpnmitem->iItem < g_DisplayCount) {
                     HMENU hPopup = CreatePopupMenu();
                     HMENU hSubPriority = CreatePopupMenu();
 
-                    WCHAR szProcName[MAX_PATH] = { 0 };
-                    ListView_GetItemText(g_hListView, lpnmitem->iItem, COL_NAME, szProcName, MAX_PATH);
+                    const DisplayRow *pRow = &g_DisplayRows[lpnmitem->iItem];
+
+                    if (pRow->type == ROW_GROUP) {
+                        AppendMenuW(hPopup, MF_STRING, IDM_TOGGLE_GROUP,
+                            GetResString(pRow->bExpanded ? IDS_MENU_COLLAPSE_GROUP : IDS_MENU_EXPAND_GROUP));
+                        AppendMenuW(hPopup, MF_SEPARATOR, 0, NULL);
+                    }
 
                     AppendMenuW(hPopup, MF_STRING, IDM_KILL_IMMEDIATE, GetResString(IDS_MENU_KILL_IMMEDIATE));
                     AppendMenuW(hPopup, MF_SEPARATOR, 0, NULL);
@@ -4014,10 +4157,10 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
                     AppendMenuW(hPopup, MF_STRING, IDM_OPEN_LOCATION, GetResString(IDS_MENU_OPEN_LOCATION));
                     AppendMenuW(hPopup, MF_SEPARATOR, 0, NULL);
 
-                    // Option pour masquer ce processus par son nom
-                    if (szProcName[0] != L'\0') {
+                    // Option pour masquer ce processus par son nom (nom canonique sans préfixe ni compteur)
+                    if (pRow->szExeName[0] != L'\0') {
                         WCHAR szHideText[MAX_PATH + 64];
-                        swprintf_s(szHideText, sizeof(szHideText) / sizeof(WCHAR), GetResString(IDS_MENU_HIDE_BY_NAME_FMT), szProcName);
+                        swprintf_s(szHideText, sizeof(szHideText) / sizeof(WCHAR), GetResString(IDS_MENU_HIDE_BY_NAME_FMT), pRow->szExeName);
                         AppendMenuW(hPopup, MF_STRING, IDM_HIDE_BY_NAME, szHideText);
                     }
                     AppendMenuW(hPopup, MF_STRING, IDM_MANAGE_EXCLUSIONS, GetResString(IDS_MENU_MANAGE_EXCLUSIONS));
@@ -4266,6 +4409,141 @@ int ProcessCompare(const void *a, const void *b) {
     }
 
     return g_bSortAscending ? diff : -diff;
+}
+
+// Tri par nom d'exécutable puis selon la colonne active (pour regrouper les instances en O(N log N))
+static int ProcessCompareByNameThenActive(const void *a, const void *b) {
+    const ProcessEntry *pA = *(const ProcessEntry**)a;
+    const ProcessEntry *pB = *(const ProcessEntry**)b;
+    int nameDiff = _wcsicmp(pA->szName, pB->szName);
+    if (nameDiff != 0) return nameDiff;
+    int activeDiff = ProcessCompare(a, b);
+    if (activeDiff != 0) return activeDiff;
+    if (pA->pid < pB->pid) return -1;
+    if (pA->pid > pB->pid) return 1;
+    return 0;
+}
+
+// Comparateur de tri des groupes/lignes racines selon la colonne active
+static int GroupCompare(const void *a, const void *b) {
+    const ProcessGroup *gA = *(const ProcessGroup**)a;
+    const ProcessGroup *gB = *(const ProcessGroup**)b;
+
+    int diff = 0;
+    switch (g_SortColumn) {
+    case COL_NAME:
+        diff = _wcsicmp(gA->szExeName, gB->szExeName);
+        break;
+    case COL_PID:
+        if (gA->repPid < gB->repPid) diff = -1;
+        else if (gA->repPid > gB->repPid) diff = 1;
+        break;
+    case COL_CPU:
+        if (gA->totalCpu < gB->totalCpu) diff = -1;
+        else if (gA->totalCpu > gB->totalCpu) diff = 1;
+        break;
+    case COL_RAM:
+        if (gA->totalRamMB < gB->totalRamMB) diff = -1;
+        else if (gA->totalRamMB > gB->totalRamMB) diff = 1;
+        break;
+    case COL_DISK:
+        if (gA->totalDiskMBPerSec < gB->totalDiskMBPerSec) diff = -1;
+        else if (gA->totalDiskMBPerSec > gB->totalDiskMBPerSec) diff = 1;
+        break;
+    case COL_NET:
+        if (gA->totalNetKBPerSec < gB->totalNetKBPerSec) diff = -1;
+        else if (gA->totalNetKBPerSec > gB->totalNetKBPerSec) diff = 1;
+        break;
+    case COL_GPU:
+        if (gA->totalGpuPercent < gB->totalGpuPercent) diff = -1;
+        else if (gA->totalGpuPercent > gB->totalGpuPercent) diff = 1;
+        break;
+    case COL_PRIORITY:
+        diff = gA->maxPriorityRank - gB->maxPriorityRank;
+        break;
+    case COL_CMDLINE:
+        diff = _wcsicmp(gA->szCmdLine, gB->szCmdLine);
+        break;
+    default:
+        diff = 0;
+        break;
+    }
+
+    if (diff == 0) {
+        diff = _wcsicmp(gA->szExeName, gB->szExeName);
+    }
+    return g_bSortAscending ? diff : -diff;
+}
+
+static BOOL IsGroupExpanded(const WCHAR *szExeName) {
+    if (!szExeName || szExeName[0] == L'\0') return FALSE;
+    for (int i = 0; i < g_ExpandedGroupCount; i++) {
+        if (_wcsicmp(g_ExpandedGroups[i], szExeName) == 0) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static void SetGroupExpanded(const WCHAR *szExeName, BOOL bExpanded) {
+    if (!szExeName || szExeName[0] == L'\0') return;
+    int foundIdx = -1;
+    for (int i = 0; i < g_ExpandedGroupCount; i++) {
+        if (_wcsicmp(g_ExpandedGroups[i], szExeName) == 0) {
+            foundIdx = i;
+            break;
+        }
+    }
+    if (bExpanded) {
+        if (foundIdx < 0 && g_ExpandedGroupCount < MAX_EXPANDED_GROUPS) {
+            wcsncpy_s(g_ExpandedGroups[g_ExpandedGroupCount], MAX_PATH, szExeName, _TRUNCATE);
+            g_ExpandedGroupCount++;
+        }
+    } else if (foundIdx >= 0) {
+        for (int i = foundIdx; i < g_ExpandedGroupCount - 1; i++) {
+            wcscpy_s(g_ExpandedGroups[i], MAX_PATH, g_ExpandedGroups[i + 1]);
+        }
+        g_ExpandedGroupCount--;
+    }
+}
+
+static void PruneExpandedGroups(void) {
+    int writeIdx = 0;
+    for (int i = 0; i < g_ExpandedGroupCount; i++) {
+        int count = 0;
+        for (int p = 0; p < g_ProcessCount; p++) {
+            if (_wcsicmp(g_Processes[p].szName, g_ExpandedGroups[i]) == 0) {
+                count++;
+                if (count >= 2) break;
+            }
+        }
+        if (count >= 2) {
+            if (writeIdx != i) {
+                wcscpy_s(g_ExpandedGroups[writeIdx], MAX_PATH, g_ExpandedGroups[i]);
+            }
+            writeIdx++;
+        }
+    }
+    g_ExpandedGroupCount = writeIdx;
+}
+
+void ToggleGroupExpandedByIndex(int rowIndex) {
+    if (rowIndex < 0 || rowIndex >= g_DisplayCount) return;
+    if (g_DisplayRows[rowIndex].type != ROW_GROUP) return;
+
+    WCHAR szExe[MAX_PATH];
+    wcsncpy_s(szExe, MAX_PATH, g_DisplayRows[rowIndex].szExeName, _TRUNCATE);
+    BOOL bNextState = !g_DisplayRows[rowIndex].bExpanded;
+    SetGroupExpanded(szExe, bNextState);
+    RebuildDisplayList();
+
+    for (int i = 0; i < g_DisplayCount; i++) {
+        if (g_DisplayRows[i].type == ROW_GROUP && _wcsicmp(g_DisplayRows[i].szExeName, szExe) == 0) {
+            ListView_SetItemState(g_hListView, i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+            ListView_EnsureVisible(g_hListView, i, FALSE);
+            break;
+        }
+    }
 }
 
 // Extraction propre des arguments CLI depuis le Process Environment Block (PEB)
@@ -4997,6 +5275,9 @@ void RefreshProcessList(void) {
         g_TopGpuHistory[PERF_HISTORY_POINTS - 1].usage = (float)(top1Gpu.value > 0.0 ? top1Gpu.value : 0.0);
     }
 
+    g_LastTotalCpuPercent = totalCpuPercent;
+    PruneExpandedGroups();
+
     if (g_bInTray || (g_hMainWnd && !IsWindowVisible(g_hMainWnd))) {
         return;
     }
@@ -5005,20 +5286,22 @@ void RefreshProcessList(void) {
         InvalidateRect(g_hGraphBanner, NULL, FALSE);
     }
 
-    // 2. Filtrage dans la liste tampon (Recherche + Toggle processus Windows + Exclusions par nom)
+    RebuildDisplayList();
+}
+
+// Reconstruit le regroupement (plié par défaut), le tri et met à jour la ListView sans scintillement
+void RebuildDisplayList(void) {
+    if (!g_hListView) return;
+
+    // 1. Filtrage dans la liste tampon (Recherche + Toggle processus Windows + Exclusions par nom)
     g_FilteredCount = 0;
     for (int i = 0; i < g_ProcessCount; i++) {
-        // Filtrage des processus exclus par leur nom
         if (IsProcessExcluded(g_Processes[i].szName)) {
             continue;
         }
-
-        // Toggle Masquer les processus Windows
         if (g_bHideWindowsProcesses && g_Processes[i].isWindowsBase) {
             continue;
         }
-
-        // Filtrage textuel (Nom ou PID)
         if (g_szSearchFilter[0] != L'\0') {
             WCHAR szPidStr[32];
             wsprintfW(szPidStr, L"%u", g_Processes[i].pid);
@@ -5030,47 +5313,201 @@ void RefreshProcessList(void) {
         g_FilteredList[g_FilteredCount++] = &g_Processes[i];
     }
 
-    // 3. Tri en mémoire via qsort
-    qsort(g_FilteredList, g_FilteredCount, sizeof(ProcessEntry*), ProcessCompare);
+    // 2. Tri par nom puis selon la colonne active pour regrouper les instances identiques
+    if (g_FilteredCount > 1) {
+        qsort(g_FilteredList, g_FilteredCount, sizeof(ProcessEntry*), ProcessCompareByNameThenActive);
+    }
 
-    // 4. Synchronisation différentielle in-place SANS scintillement
-    DWORD selectedPid = 0;
+    // 3. Agrégation par programme
+    g_GroupCount = 0;
+    int idx = 0;
+    while (idx < g_FilteredCount && g_GroupCount < MAX_HISTORY_PROCESSES) {
+        int start = idx;
+        const WCHAR *szName = g_FilteredList[start]->szName;
+        int end = start + 1;
+        while (end < g_FilteredCount && _wcsicmp(g_FilteredList[end]->szName, szName) == 0) {
+            end++;
+        }
+
+        ProcessGroup *grp = &g_Groups[g_GroupCount];
+        memset(grp, 0, sizeof(ProcessGroup));
+        wcsncpy_s(grp->szExeName, MAX_PATH, szName, _TRUNCATE);
+        grp->memberStart = start;
+        grp->memberCount = end - start;
+        grp->bExpanded = (grp->memberCount >= 2) ? IsGroupExpanded(szName) : FALSE;
+        grp->repPid = g_FilteredList[start]->pid;
+        grp->commonPriority = g_FilteredList[start]->priorityClass;
+        grp->maxPriorityRank = PriorityRank(g_FilteredList[start]->priorityClass);
+
+        for (int k = start; k < end; k++) {
+            ProcessEntry *m = g_FilteredList[k];
+            grp->totalCpu += m->cpuPercent;
+            grp->totalRamMB += m->workingSetMB;
+            grp->totalDiskMBPerSec += m->diskMBPerSec;
+            grp->totalNetKBPerSec += m->netKBPerSec;
+            grp->totalGpuPercent += m->gpuPercent;
+
+            if (m->pid < grp->repPid) {
+                grp->repPid = m->pid;
+            }
+            int r = PriorityRank(m->priorityClass);
+            if (r > grp->maxPriorityRank) {
+                grp->maxPriorityRank = r;
+            }
+            if (m->priorityClass != grp->commonPriority) {
+                grp->bPriorityMixed = TRUE;
+            }
+            if (grp->szFullPath[0] == L'\0' && m->szFullPath[0] != L'\0') {
+                wcsncpy_s(grp->szFullPath, MAX_PATH, m->szFullPath, _TRUNCATE);
+            }
+            if (grp->szCmdLine[0] == L'\0' && m->szCmdLine[0] != L'\0' && m->szCmdLine[0] != L'[') {
+                wcsncpy_s(grp->szCmdLine, 1024, m->szCmdLine, _TRUNCATE);
+            }
+        }
+        if (grp->totalCpu > 100.0) grp->totalCpu = 100.0;
+        if (grp->totalGpuPercent > 100.0) grp->totalGpuPercent = 100.0;
+        if (grp->szCmdLine[0] == L'\0') {
+            if (grp->szFullPath[0] != L'\0') {
+                wcsncpy_s(grp->szCmdLine, 1024, grp->szFullPath, _TRUNCATE);
+            } else {
+                wcsncpy_s(grp->szCmdLine, 1024, g_FilteredList[start]->szCmdLine, _TRUNCATE);
+            }
+        }
+
+        g_GroupPointers[g_GroupCount] = grp;
+        g_GroupCount++;
+        idx = end;
+    }
+
+    // 4. Tri des groupes racines selon la colonne sélectionnée
+    if (g_GroupCount > 1) {
+        qsort(g_GroupPointers, g_GroupCount, sizeof(ProcessGroup*), GroupCompare);
+    }
+
+    // 5. Sauvegarde de la sélection active avant reconstruction de g_DisplayRows
     int curSel = ListView_GetNextItem(g_hListView, -1, LVNI_SELECTED);
-    if (curSel >= 0) {
-        LVITEMW item;
-        item.mask = LVIF_PARAM;
-        item.iItem = curSel;
-        item.iSubItem = 0;
-        if (ListView_GetItem(g_hListView, &item)) {
-            selectedPid = (DWORD)item.lParam;
+    BOOL bHadSelection = (curSel >= 0 && curSel < g_DisplayCount);
+    DisplayRowType selType = ROW_SINGLE;
+    DWORD selPid = 0;
+    WCHAR selExeName[MAX_PATH] = { 0 };
+    if (bHadSelection) {
+        selType = g_DisplayRows[curSel].type;
+        selPid = g_DisplayRows[curSel].pid;
+        wcsncpy_s(selExeName, MAX_PATH, g_DisplayRows[curSel].szExeName, _TRUNCATE);
+    }
+
+    // 6. Génération de la liste plate à afficher (groupes pliés par défaut + enfants si dépliés)
+    g_DisplayCount = 0;
+    for (int g = 0; g < g_GroupCount && g_DisplayCount < MAX_HISTORY_PROCESSES; g++) {
+        ProcessGroup *grp = g_GroupPointers[g];
+        if (grp->memberCount == 1) {
+            ProcessEntry *p = g_FilteredList[grp->memberStart];
+            DisplayRow *row = &g_DisplayRows[g_DisplayCount++];
+            memset(row, 0, sizeof(DisplayRow));
+            row->type = ROW_SINGLE;
+            row->bExpanded = FALSE;
+            row->childCount = 1;
+            row->pid = p->pid;
+            wcsncpy_s(row->szExeName, MAX_PATH, p->szName, _TRUNCATE);
+            wcsncpy_s(row->szDisplayName, MAX_PATH + 32, p->szName, _TRUNCATE);
+            wcsncpy_s(row->szCmdLine, 1024, p->szCmdLine, _TRUNCATE);
+            wcsncpy_s(row->szFullPath, MAX_PATH, p->szFullPath, _TRUNCATE);
+            row->cpuPercent = p->cpuPercent;
+            row->workingSetMB = p->workingSetMB;
+            row->diskMBPerSec = p->diskMBPerSec;
+            row->netKBPerSec = p->netKBPerSec;
+            row->gpuPercent = p->gpuPercent;
+            row->priorityClass = p->priorityClass;
+            row->bPriorityMixed = FALSE;
+            row->sortPriorityRank = PriorityRank(p->priorityClass);
+        } else {
+            DisplayRow *grow = &g_DisplayRows[g_DisplayCount++];
+            memset(grow, 0, sizeof(DisplayRow));
+            grow->type = ROW_GROUP;
+            grow->bExpanded = grp->bExpanded;
+            grow->childCount = grp->memberCount;
+            grow->pid = grp->repPid;
+            wcsncpy_s(grow->szExeName, MAX_PATH, grp->szExeName, _TRUNCATE);
+            swprintf_s(grow->szDisplayName, MAX_PATH + 32, L"%s %s (%d)",
+                grp->bExpanded ? L"\x25BE" : L"\x25B8",
+                grp->szExeName, grp->memberCount);
+            wcsncpy_s(grow->szCmdLine, 1024, grp->szCmdLine, _TRUNCATE);
+            wcsncpy_s(grow->szFullPath, MAX_PATH, grp->szFullPath, _TRUNCATE);
+            grow->cpuPercent = grp->totalCpu;
+            grow->workingSetMB = grp->totalRamMB;
+            grow->diskMBPerSec = grp->totalDiskMBPerSec;
+            grow->netKBPerSec = grp->totalNetKBPerSec;
+            grow->gpuPercent = grp->totalGpuPercent;
+            grow->priorityClass = grp->commonPriority;
+            grow->bPriorityMixed = grp->bPriorityMixed;
+            grow->sortPriorityRank = grp->maxPriorityRank;
+
+            if (grp->bExpanded) {
+                for (int k = 0; k < grp->memberCount && g_DisplayCount < MAX_HISTORY_PROCESSES; k++) {
+                    ProcessEntry *p = g_FilteredList[grp->memberStart + k];
+                    DisplayRow *crow = &g_DisplayRows[g_DisplayCount++];
+                    memset(crow, 0, sizeof(DisplayRow));
+                    crow->type = ROW_CHILD;
+                    crow->bExpanded = FALSE;
+                    crow->childCount = 1;
+                    crow->pid = p->pid;
+                    wcsncpy_s(crow->szExeName, MAX_PATH, p->szName, _TRUNCATE);
+                    swprintf_s(crow->szDisplayName, MAX_PATH + 32, L"    %s", p->szName);
+                    wcsncpy_s(crow->szCmdLine, 1024, p->szCmdLine, _TRUNCATE);
+                    wcsncpy_s(crow->szFullPath, MAX_PATH, p->szFullPath, _TRUNCATE);
+                    crow->cpuPercent = p->cpuPercent;
+                    crow->workingSetMB = p->workingSetMB;
+                    crow->diskMBPerSec = p->diskMBPerSec;
+                    crow->netKBPerSec = p->netKBPerSec;
+                    crow->gpuPercent = p->gpuPercent;
+                    crow->priorityClass = p->priorityClass;
+                    crow->bPriorityMixed = FALSE;
+                    crow->sortPriorityRank = PriorityRank(p->priorityClass);
+                }
+            }
         }
     }
 
+    // 7. Synchronisation différentielle in-place SANS scintillement
     int currentItemCount = ListView_GetItemCount(g_hListView);
     int reselectIndex = -1;
 
-    for (int i = 0; i < g_FilteredCount; i++) {
-        ProcessEntry *p = g_FilteredList[i];
-        if (p->pid == selectedPid) {
-            reselectIndex = i;
+    for (int i = 0; i < g_DisplayCount; i++) {
+        DisplayRow *r = &g_DisplayRows[i];
+
+        if (bHadSelection && reselectIndex < 0) {
+            if (selType == ROW_GROUP) {
+                if ((r->type == ROW_GROUP || r->type == ROW_SINGLE) &&
+                    _wcsicmp(r->szExeName, selExeName) == 0) {
+                    reselectIndex = i;
+                }
+            } else {
+                if (r->type != ROW_GROUP && r->pid == selPid) {
+                    reselectIndex = i;
+                }
+            }
         }
 
         WCHAR szPid[32], szCpu[32], szRam[32], szDisk[32], szNet[32], szGpu[32];
-        wsprintfW(szPid, L"%u", p->pid);
-        swprintf_s(szCpu, sizeof(szCpu)/sizeof(WCHAR), L"%.1f %%", p->cpuPercent);
-        wsprintfW(szRam, GetResString(IDS_UNIT_RAM_FMT), (UINT)p->workingSetMB);
-        swprintf_s(szDisk, sizeof(szDisk)/sizeof(WCHAR), GetResString(IDS_UNIT_DISK_FMT), p->diskMBPerSec);
-        swprintf_s(szNet, sizeof(szNet)/sizeof(WCHAR), GetResString(IDS_UNIT_NET_FMT), p->netKBPerSec);
-        swprintf_s(szGpu, sizeof(szGpu)/sizeof(WCHAR), L"%.1f %%", p->gpuPercent);
-        const WCHAR *szPrio = PriorityClassToString(p->priorityClass);
+        if (r->type == ROW_GROUP) {
+            wcscpy_s(szPid, 32, L"\x2014");
+        } else {
+            wsprintfW(szPid, L"%u", r->pid);
+        }
+        swprintf_s(szCpu, sizeof(szCpu)/sizeof(WCHAR), L"%.1f %%", r->cpuPercent);
+        wsprintfW(szRam, GetResString(IDS_UNIT_RAM_FMT), (UINT)r->workingSetMB);
+        swprintf_s(szDisk, sizeof(szDisk)/sizeof(WCHAR), GetResString(IDS_UNIT_DISK_FMT), r->diskMBPerSec);
+        swprintf_s(szNet, sizeof(szNet)/sizeof(WCHAR), GetResString(IDS_UNIT_NET_FMT), r->netKBPerSec);
+        swprintf_s(szGpu, sizeof(szGpu)/sizeof(WCHAR), L"%.1f %%", r->gpuPercent);
+        const WCHAR *szPrio = (r->type == ROW_GROUP && r->bPriorityMixed) ? L"\x2014" : PriorityClassToString(r->priorityClass);
 
         if (i < currentItemCount) {
             // Mise à jour sélective si le texte a changé (zéro scintillement)
             WCHAR curBuf[MAX_PATH];
 
             ListView_GetItemText(g_hListView, i, COL_NAME, curBuf, MAX_PATH);
-            if (wcscmp(curBuf, p->szName) != 0) {
-                ListView_SetItemText(g_hListView, i, COL_NAME, p->szName);
+            if (wcscmp(curBuf, r->szDisplayName) != 0) {
+                ListView_SetItemText(g_hListView, i, COL_NAME, r->szDisplayName);
             }
 
             ListView_GetItemText(g_hListView, i, COL_PID, curBuf, MAX_PATH);
@@ -5109,15 +5546,15 @@ void RefreshProcessList(void) {
             }
 
             ListView_GetItemText(g_hListView, i, COL_CMDLINE, curBuf, MAX_PATH);
-            if (wcscmp(curBuf, p->szCmdLine) != 0) {
-                ListView_SetItemText(g_hListView, i, COL_CMDLINE, p->szCmdLine);
+            if (wcscmp(curBuf, r->szCmdLine) != 0) {
+                ListView_SetItemText(g_hListView, i, COL_CMDLINE, r->szCmdLine);
             }
 
             LVITEMW lvi;
             lvi.mask = LVIF_PARAM;
             lvi.iItem = i;
             lvi.iSubItem = 0;
-            lvi.lParam = (LPARAM)p->pid;
+            lvi.lParam = (LPARAM)r->pid;
             ListView_SetItem(g_hListView, &lvi);
         } else {
             // Insertion d'un nouvel élément apparu
@@ -5125,8 +5562,8 @@ void RefreshProcessList(void) {
             lvi.mask = LVIF_TEXT | LVIF_PARAM;
             lvi.iItem = i;
             lvi.iSubItem = COL_NAME;
-            lvi.pszText = p->szName;
-            lvi.lParam = (LPARAM)p->pid;
+            lvi.pszText = r->szDisplayName;
+            lvi.lParam = (LPARAM)r->pid;
 
             ListView_InsertItem(g_hListView, &lvi);
             ListView_SetItemText(g_hListView, i, COL_PID, szPid);
@@ -5136,12 +5573,12 @@ void RefreshProcessList(void) {
             ListView_SetItemText(g_hListView, i, COL_NET, szNet);
             ListView_SetItemText(g_hListView, i, COL_GPU, szGpu);
             ListView_SetItemText(g_hListView, i, COL_PRIORITY, (LPWSTR)szPrio);
-            ListView_SetItemText(g_hListView, i, COL_CMDLINE, p->szCmdLine);
+            ListView_SetItemText(g_hListView, i, COL_CMDLINE, r->szCmdLine);
         }
     }
 
     // Suppression des éléments superflus en fin de liste
-    while (currentItemCount > g_FilteredCount) {
+    while (currentItemCount > g_DisplayCount) {
         currentItemCount--;
         ListView_DeleteItem(g_hListView, currentItemCount);
     }
@@ -5149,14 +5586,16 @@ void RefreshProcessList(void) {
     // Préservation de la sélection active
     if (reselectIndex >= 0) {
         ListView_SetItemState(g_hListView, reselectIndex, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    } else if (bHadSelection && curSel >= 0 && curSel < g_DisplayCount) {
+        ListView_SetItemState(g_hListView, curSel, 0, LVIS_SELECTED | LVIS_FOCUSED);
     }
 
-    UpdateStatusBar(g_FilteredCount, g_ProcessCount, totalCpuPercent);
+    UpdateStatusBar(g_FilteredCount, g_ProcessCount, g_LastTotalCpuPercent);
 
     // Mettre à jour l'infobulle si une cellule tronquée est actuellement survolée
     if (g_hListTooltip && g_TipHoverItem >= 0 && g_TipHoverSubItem >= 0) {
         WCHAR szCellNow[2048] = { 0 };
-        if (g_TipHoverItem < g_FilteredCount &&
+        if (g_TipHoverItem < g_DisplayCount &&
             IsListCellTruncated(g_hListView, g_TipHoverItem, g_TipHoverSubItem, szCellNow, 2048)) {
             if (wcscmp(g_szListTipText, szCellNow) != 0) {
                 wcsncpy_s(g_szListTipText, 2048, szCellNow, _TRUNCATE);
@@ -5170,19 +5609,34 @@ void RefreshProcessList(void) {
     }
 }
 
-// Terminaison brutale immédiate sans confirmation (VK_DELETE ou bouton)
+// Terminaison brutale immédiate sans confirmation (VK_DELETE ou menu)
 void TerminateSelectedProcessImmediately(void) {
     int selectedIndex = ListView_GetNextItem(g_hListView, -1, LVNI_SELECTED);
-    if (selectedIndex < 0) return;
+    if (selectedIndex < 0 || selectedIndex >= g_DisplayCount) return;
 
-    LVITEMW item;
-    item.mask = LVIF_PARAM;
-    item.iItem = selectedIndex;
-    item.iSubItem = 0;
+    const DisplayRow *row = &g_DisplayRows[selectedIndex];
+    if (row->type == ROW_GROUP) {
+        BOOL bAnySuccess = FALSE;
+        for (int i = 0; i < g_FilteredCount; i++) {
+            ProcessEntry *p = g_FilteredList[i];
+            if (_wcsicmp(p->szName, row->szExeName) == 0) {
+                if (p->pid == 0 || p->pid == 4) continue;
+                HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, p->pid);
+                if (hProc) {
+                    if (TerminateProcess(hProc, 1)) bAnySuccess = TRUE;
+                    CloseHandle(hProc);
+                }
+            }
+        }
+        if (bAnySuccess) {
+            RefreshProcessList();
+        } else {
+            MessageBeep(MB_ICONWARNING);
+        }
+        return;
+    }
 
-    if (!ListView_GetItem(g_hListView, &item)) return;
-
-    DWORD pid = (DWORD)item.lParam;
+    DWORD pid = row->pid;
     if (pid == 0 || pid == 4) {
         MessageBeep(MB_ICONERROR);
         return;
@@ -5199,19 +5653,33 @@ void TerminateSelectedProcessImmediately(void) {
     }
 }
 
-// Définition de la classe de priorité d'un processus
+// Définition de la classe de priorité d'un processus (ou de tout un groupe)
 void SetSelectedProcessPriority(DWORD priorityClass) {
     int selectedIndex = ListView_GetNextItem(g_hListView, -1, LVNI_SELECTED);
-    if (selectedIndex < 0) return;
+    if (selectedIndex < 0 || selectedIndex >= g_DisplayCount) return;
 
-    LVITEMW item;
-    item.mask = LVIF_PARAM;
-    item.iItem = selectedIndex;
-    item.iSubItem = 0;
+    const DisplayRow *row = &g_DisplayRows[selectedIndex];
+    if (row->type == ROW_GROUP) {
+        BOOL bAnySuccess = FALSE;
+        for (int i = 0; i < g_FilteredCount; i++) {
+            ProcessEntry *p = g_FilteredList[i];
+            if (_wcsicmp(p->szName, row->szExeName) == 0) {
+                HANDLE hProc = OpenProcess(PROCESS_SET_INFORMATION, FALSE, p->pid);
+                if (hProc) {
+                    if (SetPriorityClass(hProc, priorityClass)) bAnySuccess = TRUE;
+                    CloseHandle(hProc);
+                }
+            }
+        }
+        if (bAnySuccess) {
+            RefreshProcessList();
+        } else {
+            MessageBeep(MB_ICONWARNING);
+        }
+        return;
+    }
 
-    if (!ListView_GetItem(g_hListView, &item)) return;
-
-    DWORD pid = (DWORD)item.lParam;
+    DWORD pid = row->pid;
     HANDLE hProcess = OpenProcess(PROCESS_SET_INFORMATION, FALSE, pid);
     if (hProcess) {
         SetPriorityClass(hProcess, priorityClass);

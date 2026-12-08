@@ -667,9 +667,9 @@ void GetSettingsIniPath(WCHAR* szPath, DWORD cchMax) {
     WCHAR* pLastSlash = wcsrchr(szPath, L'\\');
     if (pLastSlash) {
         *(pLastSlash + 1) = L'\0';
-        wcscat_s(szPath, cchMax, L"settings.ini");
+        wcscat_s(szPath, cchMax, L"taskmgrlite.ini");
     } else {
-        wcscpy_s(szPath, cchMax, L".\\settings.ini");
+        wcscpy_s(szPath, cchMax, L".\\taskmgrlite.ini");
     }
 }
 
